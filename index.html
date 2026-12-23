@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Party camera</title>
+<style>
+  * { box-sizing:border-box; }
+  html, body { margin:0; height:100%; background:#000; color:#fff; font-family:system-ui,Arial,sans-serif; overflow:hidden; }
+  #cam { position:fixed; inset:0; width:100%; height:100%; object-fit:cover; filter:sepia(.2) saturate(1.25) contrast(1.1) brightness(1.03); }
+  #cam.front { transform:scaleX(-1); }
+  .vig { position:fixed; inset:0; pointer-events:none; background:radial-gradient(ellipse at center, transparent 55%, rgba(0,0,0,.55)); }
+  #flash { position:fixed; inset:0; background:#fff; opacity:0; pointer-events:none; transition:opacity .35s; }
+  .top, .bottom { position:fixed; left:0; right:0; display:flex; align-items:center; justify-content:space-between; padding:16px 20px; }
+  .top { top:0; padding-top:calc(16px + env(safe-area-inset-top, 0px)); background:linear-gradient(rgba(0,0,0,.55), transparent); }
+  .bottom { bottom:0; padding-bottom:calc(28px + env(safe-area-inset-bottom, 0px)); background:linear-gradient(transparent, rgba(0,0,0,.6)); }
+  #name { font-weight:700; font-size:1.1rem; }
+  #left { background:#f2c12e; color:#161616; font-weight:800; padding:6px 14px; border-radius:20px; }
+  .side { width:56px; height:56px; border-radius:50%; border:0; background:rgba(255,255,255,.2); color:#fff; font-size:1.5rem; }
+  #shutter { width:84px; height:84px; border-radius:50%; border:5px solid #fff; background:transparent; padding:0; }
+  #shutter span { display:block; width:100%; height:100%; border-radius:50%; background:#fff; border:4px solid #000; }
+  #shutter:disabled { opacity:.35; }
+  #toast { position:fixed; left:50%; bottom:140px; transform:translateX(-50%); background:rgba(0,0,0,.75); padding:10px 18px; border-radius:20px; opacity:0; transition:opacity .3s; text-align:center; max-width:85%; }
+  #toast.on { opacity:1; }
+  #start { position:fixed; inset:0; background:#f2c12e; color:#161616; display:none; flex-direction:column; align-items:center; justify-content:center; text-align:center; padding:30px; }
+  #start button { font-size:1.2rem; font-weight:700; padding:14px 28px; border:0; border-radius:30px; background:#161616; color:#fff; margin-top:16px; }
+  #album { position:fixed; inset:0; background:#111; overflow-y:auto; display:none; padding:calc(60px + env(safe-area-inset-top, 0px)) 12px 30px; }
+  #album img { width:100%; display:block; margin-bottom:12px; }
+  #close { position:fixed; top:calc(12px + env(safe-area-inset-top, 0px)); right:16px; z-index:5; display:none; }
+  #more { display:none; margin:10px auto; font-size:1.1rem; padding:12px 24px; border-radius:24px; border:0; }
+</style>
+</head>
+<body>
+<video id="cam" autoplay playsinline muted></video>
+<div class="vig"></div>
+<div id="flash"></div>
+
+<div class="top"><span id="name">Party camera</span><span id="left">–</span></div>
+<div class="bottom">
+  <button class="side" id="album-btn" aria-label="Album">🔒</button>
+  <button id="shutter" aria-label="Take photo"><span></span></button>
+  <button class="side" id="flip" aria-label="Flip camera">⟲</button>
+</div>
+<div id="toast"></div>
+
+<div id="start">
+  <h1 style="margin:0 0 8px">Camera access needed</h1>
+  <p id="start-msg">Allow the camera so you can take party photos.</p>
+  <button id="start-btn">Open camera</button>
+</div>
+
+<button class="side" id="close" aria-label="Close album">✕</button>
+<div id="album"><button id="more">Show more</button></div>
+
+<script>
+// PASTE your Apps Script web app URL (ends in /exec) between the quotes:
+const API = 'https://script.google.com/macros/s/AKfycbywJ8B2c4EwZe3ZLpalFg3ko02f6wodLkcIQndOusTszaXoKmpOmAz8wMN07jupWLEWog/exec';
+
+const $ = id => document.getElementById(id);
+let guest;
+try { guest = localStorage.getItem('guest'); } catch (e) {}
+if (!guest) {
+  guest = Math.random().toString(36).slice(2, 12).padEnd(10, '0');
+  try { localStorage.setItem('guest', guest); } catch (e) {}
+}
+let left = 0, open = false, revealAt = 0, facing = 'environment', stream = null, busy = false, shown = 0;
+
+function toast(t) {
+  $('toast').textContent = t;
+  $('toast').classList.add('on');
+  clearTimeout(toast.t);
+  toast.t = setTimeout(() => $('toast').classList.remove('on'), 2600);
+}
+function setLeft(n) {
+  left = n;
+  $('left').textContent = n + (n === 1 ? ' shot left' : ' shots left');
+  $('shutter').disabled = n < 1 || busy;
+}
+const get = q => fetch(API + '?' + q).then(r => r.json()).then(j => { if (j.error) throw new Error(j.error); return j; });
+
+async function loadStatus() {
+  try {
+    const s = await get('action=status&guest=' + guest);
+    $('name').textContent = s.name;
+    document.title = s.name;
+    revealAt = s.revealAt; open = s.open;
+    setLeft(s.left);
+    $('album-btn').textContent = open ? '🖼️' : '🔒';
+    if (s.left < 1) toast('Your roll is finished!');
+  } catch (e) { toast('Can’t reach the party album. Check your signal.'); }
+}
+
+async function startCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: facing, width: { ideal: 1920 } }, audio: false });
+    $('cam').srcObject = stream;
+    $('cam').classList.toggle('front', facing === 'user');
+    $('start').style.display = 'none';
+  } catch (e) {
+    $('start-msg').textContent = 'Camera is blocked. Allow it in your browser settings, then tap the button.';
+    $('start').style.display = 'flex';
+  }
+}
+
+// Same film look as the live preview, baked into the saved photo
+function filmLook(c, x) {
+  const d = x.getImageData(0, 0, c.width, c.height), p = d.data;
+  for (let i = 0; i < p.length; i += 4) {
+    const px = (i / 4) % c.width, py = Math.floor(i / 4 / c.width);
+    const dx = px / c.width - .5, dy = py / c.height - .5;
+    const shade = 1 - (dx * dx + dy * dy) * .9;
+    const g = (Math.random() - .5) * 28;
+    p[i]     = ((p[i] - 128) * 1.12 + 142) * shade + g;
+    p[i + 1] = ((p[i + 1] - 128) * 1.1 + 132) * shade + g;
+    p[i + 2] = ((p[i + 2] - 128) * .95 + 120) * shade + g;
+  }
+  x.putImageData(d, 0, 0);
+  x.font = 'bold ' + Math.round(c.width / 24) + 'px monospace';
+  x.fillStyle = '#ff8a1e';
+  x.textAlign = 'right';
+  const t = new Date();
+  x.fillText((t.getMonth() + 1) + ' ' + t.getDate() + " '" + String(t.getFullYear()).slice(2), c.width * .95, c.height * .95);
+}
+
+$('shutter').onclick = async () => {
+  const v = $('cam');
+  if (busy || left < 1 || !v.videoWidth) return;
+  busy = true; $('shutter').disabled = true;
+  const k = Math.min(1, 1600 / Math.max(v.videoWidth, v.videoHeight));
+  const c = document.createElement('canvas');
+  c.width = v.videoWidth * k; c.height = v.videoHeight * k;
+  const x = c.getContext('2d');
+  if (facing === 'user') { x.translate(c.width, 0); x.scale(-1, 1); }
+  x.drawImage(v, 0, 0, c.width, c.height);
+  x.setTransform(1, 0, 0, 1, 0, 0);
+  filmLook(c, x);
+  $('flash').style.opacity = .9;
+  setTimeout(() => $('flash').style.opacity = 0, 60);
+  try {
+    const r = await fetch(API, { method: 'POST',
+      body: JSON.stringify({ guest, photo: c.toDataURL('image/jpeg', .82).split(',')[1] }) }).then(r => r.json());
+    if (r.error) throw new Error(r.error);
+    busy = false; setLeft(r.left);
+    toast(r.left < 1 ? 'That was your last shot!' : 'Saved to the party album');
+  } catch (e) {
+    busy = false; setLeft(left);
+    toast('Photo didn’t save. Please try again.');
+  }
+};
+
+$('flip').onclick = () => { facing = facing === 'user' ? 'environment' : 'user'; startCamera(); };
+$('start-btn').onclick = startCamera;
+
+$('album-btn').onclick = () => {
+  if (!open) {
+    toast('Photos unlock ' + new Date(revealAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }));
+    return;
+  }
+  $('album').style.display = 'block'; $('close').style.display = 'block';
+  if (!shown) loadMore();
+};
+$('close').onclick = () => { $('album').style.display = 'none'; $('close').style.display = 'none'; };
+$('more').onclick = loadMore;
+
+async function loadMore() {
+  $('more').disabled = true;
+  try {
+    const r = await get('action=photos&start=' + shown);
+    r.photos.forEach(src => {
+      const i = new Image(); i.src = src; i.alt = 'Party photo';
+      $('album').insertBefore(i, $('more'));
+    });
+    shown += r.photos.length;
+    $('more').style.display = shown < r.total ? 'block' : 'none';
+    if (!r.total) toast('No photos yet');
+  } catch (e) { toast('Couldn’t load photos. Try again.'); }
+  $('more').disabled = false;
+}
+
+loadStatus();
+startCamera();
+</script>
+</body>
+</html>
